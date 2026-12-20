@@ -1,0 +1,81 @@
+type Event {
+  id: ID!
+  name: String!
+  date: String!
+  tableCount: Int!
+  tableCapacity: Int!
+  createdAt: AWSDateTime!
+}
+
+type Guest {
+  id: ID!
+  eventId: ID!
+  name: String!
+  groupName: String!
+  avoidGuestIds: [ID!]!
+  rsvpStatus: String!
+}
+
+type SeatingTable {
+  number: Int!
+  guests: [Guest!]!
+}
+
+type SeatingPlan {
+  id: ID!
+  eventId: ID!
+  status: String!
+  createdAt: AWSDateTime!
+  tables: [SeatingTable!]!
+  conflicts: [String!]!
+}
+
+input CreateEventInput {
+  name: String!
+  date: String!
+  tableCount: Int!
+  tableCapacity: Int!
+}
+
+input GuestInput {
+  eventId: ID!
+  name: String!
+  groupName: String
+  avoidGuestIds: [ID!]
+}
+
+input UpdateGuestInput {
+  eventId: ID!
+  id: ID!
+  groupName: String
+  avoidGuestIds: [ID!]
+  rsvpStatus: String
+}
+
+type Query {
+  getEvent(id: ID!): Event
+  getGuests(eventId: ID!): [Guest!]!
+  getPlan(eventId: ID!): SeatingPlan
+}
+
+type Mutation {
+  createEvent(input: CreateEventInput!): Event!
+  addGuest(input: GuestInput!): Guest!
+  updateGuest(input: UpdateGuestInput!): Guest!
+  removeGuest(eventId: ID!, id: ID!): Guest!
+  generatePlan(eventId: ID!): SeatingPlan!
+  publishPlan(eventId: ID!): SeatingPlan!
+}
+
+type Subscription {
+  onGuestChanged(eventId: ID!): Guest
+    @aws_subscribe(mutations: ["addGuest", "updateGuest", "removeGuest"])
+  onPlanChanged(eventId: ID!): SeatingPlan
+    @aws_subscribe(mutations: ["generatePlan", "publishPlan"])
+}
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
