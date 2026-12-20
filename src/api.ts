@@ -243,6 +243,9 @@ export async function removeGuest(eventId: string, guestId: string, hostToken: s
   await requireMockHost(eventId, hostToken);
   const state = readMock();
   state.guests = state.guests.filter((guest) => guest.id !== guestId);
+  state.guests.forEach((guest) => {
+    guest.avoidGuestIds = guest.avoidGuestIds.filter((id) => id !== guestId);
+  });
   state.plans = state.plans.map((plan) => ({
     ...plan,
     status: plan.eventId === eventId ? "DRAFT" : plan.status,
@@ -345,6 +348,20 @@ export async function moveGuests(eventId: string, guestIds: string[], tableNumbe
   const state = readMock();
   const plan = state.plans.find((item) => item.eventId === eventId);
   if (!plan || plan.status !== "DRAFT") throw new Error("Generate a draft seating plan before moving guests.");
+  if (!Number.isInteger(tableNumber) || tableNumber < 1 || tableNumber > event.tableCount) {
+    throw new Error("Choose a valid table.");
+  }
+  const currentGuests = new Map(
+    state.guests
+      .filter((guest) => guest.eventId === eventId && guest.rsvpStatus !== "DECLINED")
+      .map((guest) => [guest.id, guest]),
+  );
+  for (const table of plan.tables) {
+    table.guests = table.guests.flatMap((snapshot) => {
+      const guest = currentGuests.get(snapshot.id);
+      return guest ? [guest] : [];
+    });
+  }
   const selectedIds = new Set(guestIds);
   const source = plan.tables.flatMap((table) => table.guests);
   const selected = source.filter((guest) => selectedIds.has(guest.id));
@@ -389,10 +406,49 @@ export async function publishPlan(eventId: string, hostToken: string): Promise<S
   const state = readMock();
   const plan = state.plans.find((item) => item.eventId === eventId);
   if (!plan) throw new Error("Generate a seating plan before publishing it.");
+  const event = state.events.find((item) => item.id === eventId);
+  if (!event) throw new Error("Event not found.");
+  const currentGuests = new Map(
+    state.guests
+      .filter((guest) => guest.eventId === eventId)
+      .map((guest) => [guest.id, guest]),
+  );
+  for (const table of plan.tables) {
+    table.guests = table.guests.flatMap((snapshot) => {
+      const guest = currentGuests.get(snapshot.id);
+      return guest && guest.rsvpStatus !== "DECLINED" ? [guest] : [];
+    });
+  }
   const seated = plan.tables.flatMap((table) => table.guests.map((guest) => guest.id));
   const expected = state.guests.filter((guest) => guest.eventId === eventId && guest.rsvpStatus !== "DECLINED").map((guest) => guest.id);
   if (new Set(seated).size !== seated.length || seated.length !== expected.length || expected.some((id) => !seated.includes(id))) {
     throw new Error("Seat every non-declined guest exactly once before publishing the plan.");
+  }
+  if (plan.tables.some((table) => table.guests.length > event.tableCapacity)) {
+    throw new Error("A table exceeds its seating capacity.");
+  }
+  for (const table of plan.tables) {
+    for (let index = 0; index < table.guests.length; index += 1) {
+      for (const other of table.guests.slice(index + 1)) {
+        if (table.guests[index].avoidGuestIds.includes(other.id) || other.avoidGuestIds.includes(table.guests[index].id)) {
+          throw new Error(`${table.guests[index].name} and ${other.name} must sit apart.`);
+        }
+      }
+    }
+  }
+  const groupTables = new Map<string, Set<number>>();
+  for (const table of plan.tables) {
+    for (const guest of table.guests) {
+      const group = guest.groupName.trim().toLowerCase();
+      if (group) {
+        const numbers = groupTables.get(group) ?? new Set<number>();
+        numbers.add(table.number);
+        groupTables.set(group, numbers);
+      }
+    }
+  }
+  if ([...groupTables.values()].some((numbers) => numbers.size > 1)) {
+    throw new Error("Guests in a group must sit together before the plan can be published.");
   }
   plan.status = "PUBLISHED";
   writeMock(state);

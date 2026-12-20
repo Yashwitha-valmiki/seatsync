@@ -276,6 +276,12 @@ def remove_guest(event_id, guest_id, host_token):
     if not guest:
         raise ValueError("Guest not found.")
     TABLE.delete_item(Key={"pk": event_id, "sk": f"GUEST#{guest_id}"})
+    for other in get_guests(event_id):
+        if guest_id in (other.get("avoidGuestIds") or []):
+            other["avoidGuestIds"] = [
+                item for item in other.get("avoidGuestIds", []) if item != guest_id
+            ]
+            TABLE.put_item(Item=with_expiry(other))
     plan = get_plan(event_id)
     if plan:
         for table in plan.get("tables", []):
@@ -309,14 +315,31 @@ def move_guests(event_id, guest_ids, table_number, host_token):
     ids = set(guest_ids)
     if not ids or len(ids) != len(guest_ids):
         raise ValueError("Select one or more guests to move.")
+    current_guests = {guest["id"]: guest for guest in get_guests(event_id)}
     tables = plan.get("tables", [])
     located = {
-        guest["id"]: (table, guest)
-        for table in tables for guest in table.get("guests", [])
+        guest["id"]: (table, current_guests[guest["id"]])
+        for table in tables
+        for guest in table.get("guests", [])
+        if guest["id"] in current_guests
+        and current_guests[guest["id"]].get("rsvpStatus") != "DECLINED"
     }
+    for table in tables:
+        table["guests"] = [
+            current_guests[guest["id"]]
+            for guest in table.get("guests", [])
+            if guest["id"] in current_guests
+            and current_guests[guest["id"]].get("rsvpStatus") != "DECLINED"
+        ]
     if not ids.issubset(located):
         raise ValueError("One or more selected guests are not in this seating plan.")
-    selected = [located[guest_id][1] for guest_id in ids]
+    selected = [
+        located[guest_id][1]
+        for table in tables
+        for guest in table.get("guests", [])
+        if guest["id"] in ids
+        for guest_id in [guest["id"]]
+    ]
     for index, first in enumerate(selected):
         for second in selected[index + 1:]:
             if (
@@ -342,7 +365,7 @@ def move_guests(event_id, guest_ids, table_number, host_token):
     } | moving_ids
     if len(target_guest_ids) > int(event["tableCapacity"]):
         raise ValueError("That table does not have enough seats for everyone selected.")
-    all_guests = {guest["id"]: guest for table in tables for guest in table.get("guests", [])}
+    all_guests = current_guests
     for guest_id in moving_ids:
         guest = all_guests[guest_id]
         for other_id in target_guest_ids - moving_ids:
@@ -375,6 +398,14 @@ def publish_plan(event_id, host_token):
     if not plan:
         raise ValueError("Generate a seating plan before publishing it.")
     guests = get_guests(event_id)
+    current_guests = {guest["id"]: guest for guest in guests}
+    for table in plan.get("tables", []):
+        table["guests"] = [
+            current_guests[guest["id"]]
+            for guest in table.get("guests", [])
+            if guest["id"] in current_guests
+            and current_guests[guest["id"]].get("rsvpStatus") != "DECLINED"
+        ]
     seated_ids = [
         guest["id"]
         for table in plan.get("tables", [])

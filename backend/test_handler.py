@@ -100,6 +100,24 @@ class SeatingSolverTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must be moved together"):
                 handler.move_guests("event-1", ["a"], 2, "A" * 43)
 
+    def test_move_uses_latest_group_preferences_not_plan_snapshot(self):
+        plan = {
+            "pk": "event-1",
+            "sk": "PLAN#LATEST",
+            "id": "plan-1",
+            "eventId": "event-1",
+            "status": "DRAFT",
+            "tables": [
+                {"number": 1, "guests": [dict(self.guests[0], groupName="")]},
+                {"number": 2, "guests": [dict(self.guests[1], groupName="")]},
+            ],
+        }
+        self.guests[1]["groupName"] = "Family"
+        with patch.object(handler, "require_host", return_value=self.event), \
+             patch.object(handler, "get_plan", return_value=plan):
+            with self.assertRaisesRegex(ValueError, "must be moved together"):
+                handler.move_guests("event-1", ["a"], 2, "A" * 43)
+
 
 class AccessControlTests(unittest.TestCase):
     def test_host_token_must_match_stored_sha256_hash(self):
@@ -171,6 +189,57 @@ class AccessControlTests(unittest.TestCase):
                     "info": {"fieldName": "getGuests"},
                     "arguments": {"eventId": "event-1"},
                 }, None)
+
+
+class GuestManagementTests(unittest.TestCase):
+    def test_removing_guest_clears_other_guests_keep_apart_preferences(self):
+        guest = {"id": "guest-1", "eventId": "event-1", "name": "Sam"}
+        other = {
+            "id": "guest-2",
+            "eventId": "event-1",
+            "avoidGuestIds": ["guest-1", "guest-3"],
+        }
+        with patch.object(handler, "require_host"), \
+             patch.object(handler, "get_guest", return_value=guest), \
+             patch.object(handler, "get_guests", return_value=[other]), \
+             patch.object(handler, "get_plan", return_value=None), \
+             patch.object(handler.TABLE, "delete_item"), \
+             patch.object(handler.TABLE, "put_item") as put_item:
+            handler.remove_guest("event-1", "guest-1", "A" * 43)
+        put_item.assert_called_once()
+        self.assertEqual(put_item.call_args.kwargs["Item"]["avoidGuestIds"], ["guest-3"])
+
+    def test_publishing_rejects_latest_keep_apart_preference(self):
+        event = {"tableCapacity": 3}
+        first = {
+            "id": "guest-1",
+            "name": "Sam",
+            "groupName": "",
+            "avoidGuestIds": [],
+            "rsvpStatus": "ATTENDING",
+        }
+        second = {
+            "id": "guest-2",
+            "name": "Alex",
+            "groupName": "",
+            "avoidGuestIds": ["guest-1"],
+            "rsvpStatus": "ATTENDING",
+        }
+        plan = {
+            "status": "DRAFT",
+            "tables": [{
+                "number": 1,
+                "guests": [
+                    dict(first),
+                    {**second, "avoidGuestIds": []},
+                ],
+            }],
+        }
+        with patch.object(handler, "require_host", return_value=event), \
+             patch.object(handler, "get_plan", return_value=plan), \
+             patch.object(handler, "get_guests", return_value=[first, second]):
+            with self.assertRaisesRegex(ValueError, "must sit apart"):
+                handler.publish_plan("event-1", "A" * 43)
 
 
 if __name__ == "__main__":

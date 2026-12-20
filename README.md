@@ -18,7 +18,7 @@ The solver uses a bounded constraint search. It reports when seating rules canno
 - React + TypeScript + Vite
 - AWS Amplify Hosting for the web app
 - AWS AppSync GraphQL API
-- Amazon DynamoDB on-demand table with 90-day item expiry
+- Amazon DynamoDB on-demand table with 730-day item expiry
 - AWS Lambda (Python 3.12) for API operations and seating generation
 - AWS Step Functions Express workflow to run the solver
 
