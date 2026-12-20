@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "build": "tsc",
+    "build": "tsc --noEmit",
     "deploy": "npm run build && cdk deploy",
     "diff": "npm run build && cdk diff",
     "destroy": "cdk destroy"

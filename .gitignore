@@ -3,8 +3,12 @@ dist/
 cdk.out/
 infra/node_modules/
 infra/cdk.out/
+infra/**/*.js
+infra/**/*.d.ts
 .env
 .env.local
 coverage/
 .venv/
+__pycache__/
+*.py[cod]
 .DS_Store
