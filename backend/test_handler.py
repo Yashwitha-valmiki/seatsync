@@ -1,5 +1,7 @@
 import unittest
 import os
+import hashlib
+import secrets
 from unittest.mock import patch
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
@@ -59,6 +61,116 @@ class SeatingSolverTests(unittest.TestCase):
         self.guests[1]["avoidGuestIds"] = ["a"]
         with self.assertRaisesRegex(ValueError, "includes guests who must sit apart"):
             handler.solve_seating({"eventId": "event-1"})
+
+    def test_move_guest_keeps_group_together_and_updates_draft(self):
+        self.guests[2]["avoidGuestIds"] = []
+        plan = {
+            "pk": "event-1",
+            "sk": "PLAN#LATEST",
+            "id": "plan-1",
+            "eventId": "event-1",
+            "status": "DRAFT",
+            "tables": [
+                {"number": 1, "guests": [self.guests[0], self.guests[1]]},
+                {"number": 2, "guests": [self.guests[2]]},
+            ],
+        }
+        with patch.object(handler, "require_host", return_value=self.event), \
+             patch.object(handler, "get_plan", return_value=plan), \
+             patch.object(handler.TABLE, "put_item") as put_item:
+            updated = handler.move_guests("event-1", ["a", "b"], 2, "A" * 43)
+        self.assertEqual(updated["tables"][0]["guests"], [])
+        self.assertEqual([guest["id"] for guest in updated["tables"][1]["guests"]], ["c", "a", "b"])
+        put_item.assert_called_once()
+
+    def test_move_guest_rejects_partial_group_move(self):
+        plan = {
+            "pk": "event-1",
+            "sk": "PLAN#LATEST",
+            "id": "plan-1",
+            "eventId": "event-1",
+            "status": "DRAFT",
+            "tables": [
+                {"number": 1, "guests": [self.guests[0], self.guests[1]]},
+                {"number": 2, "guests": [self.guests[2]]},
+            ],
+        }
+        with patch.object(handler, "require_host", return_value=self.event), \
+             patch.object(handler, "get_plan", return_value=plan):
+            with self.assertRaisesRegex(ValueError, "must be moved together"):
+                handler.move_guests("event-1", ["a"], 2, "A" * 43)
+
+
+class AccessControlTests(unittest.TestCase):
+    def test_host_token_must_match_stored_sha256_hash(self):
+        token = secrets.token_urlsafe(32)
+        stored = {"id": "event-1", "ownerTokenHash": hashlib.sha256(token.encode()).hexdigest()}
+        with patch.object(handler, "get_event", return_value=stored):
+            self.assertEqual(handler.require_host("event-1", token), stored)
+            with self.assertRaisesRegex(ValueError, "Host access denied"):
+                handler.require_host("event-1", secrets.token_urlsafe(32))
+
+    def test_public_event_projection_does_not_expose_host_hash(self):
+        item = {
+            "id": "event-1",
+            "ownerTokenHash": "private",
+            "pk": "event-1",
+            "sk": "META",
+            "expiresAt": 123,
+            "name": "Wedding",
+        }
+        self.assertEqual(handler.public_item(item), {"id": "event-1", "name": "Wedding"})
+
+    def test_guest_portal_returns_only_one_guest_and_published_table(self):
+        guest = {
+            "id": "guest-1",
+            "eventId": "event-1",
+            "name": "Sam",
+            "rsvpStatus": "ATTENDING",
+            "inviteTokenHash": "secret-hash",
+        }
+        with patch.object(handler, "get_event", return_value={"name": "Wedding", "date": "2027-01-01"}), \
+             patch.object(handler, "get_plan", return_value={
+                 "status": "PUBLISHED",
+                 "tables": [{"number": 4, "guests": [{"id": "guest-1"}]}],
+             }):
+            result = handler.guest_portal(guest)
+        self.assertEqual(result["guestName"], "Sam")
+        self.assertEqual(result["tableNumber"], 4)
+        self.assertNotIn("inviteTokenHash", result)
+        self.assertNotIn("guests", result)
+
+    def test_invalid_rsvp_value_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "RSVP must be ATTENDING or DECLINED"):
+            handler.submit_guest_rsvp({"rsvpStatus": "PENDING"}, "PENDING")
+
+    def test_guest_token_is_looked_up_only_by_stored_hash(self):
+        token = secrets.token_urlsafe(32)
+        guest = {"id": "guest-1", "inviteTokenHash": hashlib.sha256(token.encode()).hexdigest()}
+        with patch.object(handler.TABLE, "query", return_value={"Items": [guest]}) as query:
+            self.assertEqual(handler.find_guest_by_token(token), guest)
+        query.assert_called_once()
+        self.assertNotIn(token, str(query.call_args))
+
+    def test_rsvp_link_can_update_only_its_guest_record(self):
+        guest = {"id": "guest-1", "eventId": "event-1", "rsvpStatus": "PENDING"}
+        with patch.object(handler.TABLE, "put_item") as put_item, \
+             patch.object(handler, "invalidate_plan"):
+            updated = handler.submit_guest_rsvp(guest, "ATTENDING")
+        self.assertEqual(updated["rsvpStatus"], "ATTENDING")
+        put_item.assert_called_once()
+        self.assertEqual(put_item.call_args.kwargs["Item"]["id"], "guest-1")
+
+    def test_host_operations_reject_missing_access_token(self):
+        with patch.object(handler, "get_event", return_value={
+            "id": "event-1",
+            "ownerTokenHash": hashlib.sha256(b"correct-token-that-is-at-least-32-bytes").hexdigest(),
+        }):
+            with self.assertRaisesRegex(ValueError, "Invalid access link"):
+                handler.lambda_handler({
+                    "info": {"fieldName": "getGuests"},
+                    "arguments": {"eventId": "event-1"},
+                }, None)
 
 
 if __name__ == "__main__":

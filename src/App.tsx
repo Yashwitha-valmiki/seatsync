@@ -12,6 +12,7 @@ import {
   LayoutDashboard,
   Link2,
   LoaderCircle,
+  Pencil,
   Plus,
   Send,
   Sparkles,
@@ -28,15 +29,25 @@ import {
   getActiveEventId,
   getEvent,
   getGuests,
+  getGuestPortal,
+  getGuestUrl,
+  getHostUrl,
   getPlan,
-  getRsvpUrl,
+  getStoredHostToken,
+  getStoredInvite,
   isAwsConnected,
+  moveGuests,
   publishPlan,
   removeGuest,
+  rotateGuestInvite,
   RsvpStatus,
+  saveInvite,
   SeatingEvent,
   SeatingPlan,
+  GuestPortal,
+  createSecret,
   setActiveEventId,
+  submitGuestRsvp,
   updateGuest,
   watchEvent,
   Guest,
@@ -72,28 +83,45 @@ function displayDate(date: string): string {
   });
 }
 
+function getFragmentValue(key: "host" | "guest"): string | null {
+  return new URLSearchParams(window.location.hash.slice(1)).get(key);
+}
+
 function App() {
   const [event, setEvent] = useState<SeatingEvent | null>(null);
   const [guests, setGuests] = useState<Guest[]>([]);
   const [plan, setPlan] = useState<SeatingPlan | null>(null);
+  const [guestPortal, setGuestPortal] = useState<GuestPortal | null>(null);
   const [view, setView] = useState<View>("overview");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const requestedEventId = new URLSearchParams(window.location.search).get("event");
+  const activeEventId = getActiveEventId();
   const [eventId, setEventId] = useState(
-    new URLSearchParams(window.location.search).get("event") ?? getActiveEventId(),
+    requestedEventId ?? activeEventId,
+  );
+  const [guestToken, setGuestToken] = useState(() => getFragmentValue("guest"));
+  const [hostToken, setHostToken] = useState(
+    () => {
+      const linkEventId = requestedEventId ?? activeEventId;
+      return getFragmentValue("host") ?? (linkEventId ? getStoredHostToken(linkEventId) : null);
+    },
   );
   const [guestName, setGuestName] = useState("");
   const [groupName, setGroupName] = useState("");
   const [avoidGuestIds, setAvoidGuestIds] = useState<string[]>([]);
+  const [editingGuest, setEditingGuest] = useState<Guest | null>(null);
+  const [editGroupName, setEditGroupName] = useState("");
+  const [editAvoidGuestIds, setEditAvoidGuestIds] = useState<string[]>([]);
   const [eventName, setEventName] = useState("");
   const [eventDate, setEventDate] = useState("");
   const [tableCount, setTableCount] = useState(10);
   const [tableCapacity, setTableCapacity] = useState(8);
   const [copied, setCopied] = useState(false);
 
-  const guestMode = new URLSearchParams(window.location.search).has("event");
+  const guestMode = Boolean(guestToken);
   const attending = guests.filter((guest) => guest.rsvpStatus === "ATTENDING").length;
   const declined = guests.filter((guest) => guest.rsvpStatus === "DECLINED").length;
   const pending = guests.length - attending - declined;
@@ -104,11 +132,29 @@ function App() {
       setLoading(false);
       return;
     }
+    if (guestToken) {
+      try {
+        setGuestPortal(await getGuestPortal(guestToken));
+        setError("");
+      } catch (caught) {
+        setGuestPortal(null);
+        setError(caught instanceof Error ? caught.message : "This private RSVP link is invalid.");
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    if (!hostToken) {
+      setEvent(null);
+      setError("Open your private host link to access this event.");
+      setLoading(false);
+      return;
+    }
     try {
       const [nextEvent, nextGuests, nextPlan] = await Promise.all([
-        getEvent(eventId),
-        getGuests(eventId),
-        getPlan(eventId),
+        getEvent(eventId, hostToken),
+        getGuests(eventId, hostToken),
+        getPlan(eventId, hostToken),
       ]);
       if (!nextEvent) {
         setError("This event link is invalid or the event is no longer available.");
@@ -122,20 +168,39 @@ function App() {
         setError("");
       }
     } catch (caught) {
+      setEvent(null);
+      setGuests([]);
+      setPlan(null);
       setError(caught instanceof Error ? caught.message : "Could not load your event.");
     } finally {
       setLoading(false);
     }
-  }, [eventId]);
+  }, [eventId, guestToken, hostToken]);
+
+  useEffect(() => {
+    const syncLinkCredentials = () => {
+      const guest = getFragmentValue("guest");
+      const host = getFragmentValue("host");
+      setGuestToken(guest);
+      setHostToken(host);
+      setGuestPortal(null);
+      setEvent(null);
+      setGuests([]);
+      setPlan(null);
+      setLoading(true);
+    };
+    window.addEventListener("hashchange", syncLinkCredentials);
+    return () => window.removeEventListener("hashchange", syncLinkCredentials);
+  }, []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   useEffect(() => {
-    if (!eventId) return;
-    return watchEvent(eventId, () => void refresh());
-  }, [eventId, refresh]);
+    if (!eventId || !hostToken || guestToken) return;
+    return watchEvent(eventId, hostToken, () => void refresh());
+  }, [eventId, guestToken, hostToken, refresh]);
 
   useEffect(() => {
     if (!notice) return;
@@ -152,15 +217,17 @@ function App() {
     setBusy(true);
     setError("");
     try {
+      const ownerSecret = createSecret();
       const created = await createEvent({
         name: eventName.trim(),
         date: eventDate,
         tableCount,
         tableCapacity,
-      });
-      setActiveEventId(created.id);
+      }, ownerSecret);
+      setActiveEventId(created.id, ownerSecret);
+      setHostToken(ownerSecret);
       setEventId(created.id);
-      window.history.replaceState({}, "", window.location.pathname);
+      window.history.replaceState({}, "", getHostUrl(created.id, ownerSecret));
       setNotice("Your event space is ready.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not create the event.");
@@ -171,15 +238,16 @@ function App() {
 
   async function handleAddGuest(eventForm: React.FormEvent) {
     eventForm.preventDefault();
-    if (!event || !guestName.trim()) return;
+    if (!event || !hostToken || !guestName.trim()) return;
     setBusy(true);
     setError("");
     try {
-      await addGuest(event.id, {
+      const guest = await addGuest(event.id, hostToken, {
         name: guestName.trim(),
         groupName: groupName.trim(),
         avoidGuestIds,
       });
+      if (guest.inviteToken) saveInvite(event.id, guest.id, guest.inviteToken);
       setGuestName("");
       setGroupName("");
       setAvoidGuestIds([]);
@@ -196,15 +264,21 @@ function App() {
     setBusy(true);
     setError("");
     try {
+      const ownerSecret = createSecret();
       const created = await createEvent({
         name: "Aarav & Meera's Wedding",
         date: "2026-12-27",
         tableCount: 4,
         tableCapacity: 4,
-      });
-      for (const guest of sampleGuests) await addGuest(created.id, { ...guest, avoidGuestIds: [] });
-      setActiveEventId(created.id);
+      }, ownerSecret);
+      for (const guest of sampleGuests) {
+        const added = await addGuest(created.id, ownerSecret, { ...guest, avoidGuestIds: [] });
+        if (added.inviteToken) saveInvite(created.id, added.id, added.inviteToken);
+      }
+      setActiveEventId(created.id, ownerSecret);
+      setHostToken(ownerSecret);
       setEventId(created.id);
+      window.history.replaceState({}, "", getHostUrl(created.id, ownerSecret));
       setNotice("Sample wedding loaded. Add constraints or generate a seating plan.");
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not load the sample event.");
@@ -214,11 +288,11 @@ function App() {
   }
 
   async function handleGenerate() {
-    if (!event) return;
+    if (!event || !hostToken) return;
     setBusy(true);
     setError("");
     try {
-      await generatePlan(event.id);
+      await generatePlan(event.id, hostToken);
       setView("seating");
       setNotice("A draft seating plan is ready to review.");
       await refresh();
@@ -230,11 +304,11 @@ function App() {
   }
 
   async function handlePublish() {
-    if (!event) return;
+    if (!event || !hostToken) return;
     setBusy(true);
     setError("");
     try {
-      await publishPlan(event.id);
+      await publishPlan(event.id, hostToken);
       setNotice("Your seating plan is now published.");
       await refresh();
     } catch (caught) {
@@ -244,13 +318,13 @@ function App() {
     }
   }
 
-  async function handleRsvp(guest: Guest, status: RsvpStatus) {
+  async function handleRsvp(status: RsvpStatus) {
+    if (!guestToken) return;
     setBusy(true);
     setError("");
     try {
-      await updateGuest(guest.eventId, guest.id, { rsvpStatus: status });
+      setGuestPortal(await submitGuestRsvp(guestToken, status));
       setNotice("Your RSVP has been updated.");
-      await refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not update RSVP.");
     } finally {
@@ -259,11 +333,11 @@ function App() {
   }
 
   async function handleDeleteGuest(guest: Guest) {
-    if (!window.confirm(`Remove ${guest.name} from the guest list?`)) return;
+    if (!hostToken || !window.confirm(`Remove ${guest.name} from the guest list?`)) return;
     setBusy(true);
     setError("");
     try {
-      await removeGuest(guest.eventId, guest.id);
+      await removeGuest(guest.eventId, guest.id, hostToken);
       setNotice(`${guest.name} removed.`);
       await refresh();
     } catch (caught) {
@@ -273,15 +347,79 @@ function App() {
     }
   }
 
-  async function copyRsvpLink() {
-    if (!event) return;
+  async function copyHostLink() {
+    if (!event || !hostToken) return;
     try {
-      await navigator.clipboard.writeText(getRsvpUrl(event.id));
+      await navigator.clipboard.writeText(getHostUrl(event.id, hostToken));
       setCopied(true);
-      setNotice("RSVP link copied. Share it with your guests.");
+      setNotice("Private host link copied. Only share it with a co-host you trust.");
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      setError("Could not copy the link. Copy it from your browser address bar instead.");
+      setError("Could not copy the host link. Copy it from your browser address bar instead.");
+    }
+  }
+
+  async function copyGuestInvite(guest: Guest) {
+    if (!event || !hostToken) return;
+    setError("");
+    try {
+      let inviteToken = getStoredInvite(event.id, guest.id);
+      if (!inviteToken) {
+        const rotated = await rotateGuestInvite(event.id, guest.id, hostToken);
+        inviteToken = rotated.inviteToken ?? null;
+        if (!inviteToken) throw new Error("SeatSync could not create a new private RSVP link.");
+        saveInvite(event.id, guest.id, inviteToken);
+      }
+      await navigator.clipboard.writeText(getGuestUrl(event.id, inviteToken));
+      setNotice(`Private RSVP link copied for ${guest.name}.`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not create the RSVP link.");
+    }
+  }
+
+  async function moveGuestToTable(guest: Guest, tableNumber: number) {
+    if (!event || !hostToken || !plan) return;
+    const sameGroup = guest.groupName.trim()
+      ? plan.tables.flatMap((table) => table.guests)
+        .filter((item) => item.groupName.trim().toLowerCase() === guest.groupName.trim().toLowerCase())
+        .map((item) => item.id)
+      : [guest.id];
+    setBusy(true);
+    setError("");
+    try {
+      await moveGuests(event.id, sameGroup, tableNumber, hostToken);
+      setNotice(sameGroup.length > 1 ? `Moved ${sameGroup.length} guests together.` : `${guest.name} moved to Table ${tableNumber}.`);
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not move the guest.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function startEditingGuest(guest: Guest) {
+    setEditingGuest(guest);
+    setEditGroupName(guest.groupName);
+    setEditAvoidGuestIds(guest.avoidGuestIds);
+  }
+
+  async function saveGuestPreferences(form: React.FormEvent) {
+    form.preventDefault();
+    if (!editingGuest || !hostToken) return;
+    setBusy(true);
+    setError("");
+    try {
+      await updateGuest(editingGuest.eventId, editingGuest.id, hostToken, {
+        groupName: editGroupName.trim(),
+        avoidGuestIds: editAvoidGuestIds,
+      });
+      setEditingGuest(null);
+      setNotice("Guest seating preferences updated. Review the refreshed seating plan.");
+      await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not update guest preferences.");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -307,44 +445,60 @@ function App() {
     return <div className="loading-screen"><LoaderCircle className="spin" size={28} /><span>Setting the table...</span></div>;
   }
 
-  if (guestMode && event) {
+  if (guestMode && guestPortal) {
     return (
       <div className="guest-page">
         <header className="guest-topbar"><Brand /><span className="guest-tag">Guest RSVP</span></header>
         <main className="guest-content">
           <div className="eyebrow"><span className="eyebrow-dot" /> YOU'RE INVITED</div>
-          <h1>{event.name}</h1>
-          <p className="guest-date">{displayDate(event.date)}</p>
+          <h1>{guestPortal.eventName}</h1>
+          <p className="guest-date">{displayDate(guestPortal.eventDate)}</p>
           <section className="rsvp-card" id="rsvp">
-            <div className="rsvp-heading"><div><span className="section-kicker">KINDLY RESPOND</span><h2>Will you be joining us?</h2></div><div className="rsvp-icon"><Send size={19} /></div></div>
-            <p>Find your name below and let the hosts know. You can update your response anytime.</p>
-            <div className="guest-rsvp-list">
-              {guests.length === 0 && <div className="empty-row">The hosts are still adding guests. Check back soon.</div>}
-              {guests.map((guest) => (
-                <div className="rsvp-guest-row" key={guest.id}>
-                  <Avatar name={guest.name} />
-                  <div className="rsvp-guest-name"><strong>{guest.name}</strong><small>{guest.groupName || "Guest"}</small></div>
-                  <div className="rsvp-actions">
-                    {rsvpOptions.map((status) => (
-                      <button
-                        key={status}
-                        className={`rsvp-option ${guest.rsvpStatus === status ? "selected" : ""}`}
-                        disabled={busy}
-                        onClick={() => void handleRsvp(guest, status)}
-                      >
-                        {status === "ATTENDING" ? "Joyfully accept" : "Regretfully decline"}
-                      </button>
-                    ))}
-                    {guest.rsvpStatus === "PENDING" && <span className="status-pill pending">Awaiting response</span>}
-                  </div>
-                </div>
-              ))}
+            <div className="rsvp-heading"><div><span className="section-kicker">KINDLY RESPOND</span><h2>Will you be joining us, {guestPortal.guestName.split(" ")[0]}?</h2></div><div className="rsvp-icon"><Send size={19} /></div></div>
+            <p>Your private invitation is just for you. Let the hosts know whether you can make it.</p>
+            <div className="private-rsvp-row">
+              <Avatar name={guestPortal.guestName} />
+              <div className="rsvp-guest-name"><strong>{guestPortal.guestName}</strong><small>Your response is private to your invitation</small></div>
+              <div className="rsvp-actions">
+                {rsvpOptions.map((status) => (
+                  <button
+                    key={status}
+                    className={`rsvp-option ${guestPortal.rsvpStatus === status ? "selected" : ""}`}
+                    disabled={busy}
+                    onClick={() => void handleRsvp(status)}
+                  >
+                    {status === "ATTENDING" ? "Joyfully accept" : "Regretfully decline"}
+                  </button>
+                ))}
+                {guestPortal.rsvpStatus === "PENDING" && <span className="status-pill pending">Awaiting response</span>}
+              </div>
             </div>
-            <p className="privacy-note"><CircleHelp size={15} /> Only share this RSVP link with invited guests.</p>
+            {guestPortal.seatingPublished
+              ? <div className="guest-table-assignment">{guestPortal.tableNumber ? <>Your seat is at <strong>Table {guestPortal.tableNumber}</strong>.</> : "The host has published the seating plan. Please contact them about your table assignment."}</div>
+              : <p className="privacy-note"><CircleHelp size={15} /> Your table assignment will appear here once the host publishes it.</p>}
           </section>
           <p className="guest-footer">Thoughtfully planned with <strong>SeatSync</strong></p>
         </main>
         <Toast error={error} notice={notice} onDismiss={() => { setError(""); setNotice(""); }} />
+      </div>
+    );
+  }
+
+  if (guestMode) {
+    return (
+      <div className="guest-page">
+        <header className="guest-topbar"><Brand /><span className="guest-tag">Private invitation</span></header>
+        <main className="guest-content"><section className="rsvp-card"><h2>This RSVP link is unavailable</h2><p>It may have been replaced by the host. Ask them to send you a fresh private invitation.</p></section></main>
+        <Toast error={error} notice="" onDismiss={() => setError("")} />
+      </div>
+    );
+  }
+
+  if (eventId && (!hostToken || !event)) {
+    return (
+      <div className="guest-page">
+        <header className="guest-topbar"><Brand /><span className="guest-tag">Private host workspace</span></header>
+        <main className="guest-content"><section className="rsvp-card"><h2>Private host link required</h2><p>{error || "This event is protected. Open the private host link saved by its creator. Do not share that link with guests."}</p><button className="outline-button" onClick={() => window.location.assign(window.location.pathname)}>Back to SeatSync</button></section></main>
       </div>
     );
   }
@@ -376,7 +530,7 @@ function App() {
               <button className="primary-button full-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />} Create your event <ArrowRight size={17} /></button>
             </form>
             <button className="sample-link" disabled={busy} onClick={() => void handleSampleEvent()}>Explore with sample wedding data <ArrowDownRight size={15} /></button>
-            <div className="secure-note"><CheckCircle2 size={14} /> Anyone with the event link can access this demo event.</div>
+            <div className="secure-note"><CheckCircle2 size={14} /> Private host workspace with separate guest RSVP links.</div>
           </div>
         </main>
         <footer className="welcome-footer"><span>SEATSYNC</span><span>Make room for what matters.</span><span>Built for your big day <span className="footer-heart">♥</span></span></footer>
@@ -406,7 +560,7 @@ function App() {
           <NavButton active={view === "seating"} icon={<Utensils size={18} />} label="Seating plan" onClick={() => setView("seating")} />
         </nav>
         <div className="sidebar-bottom">
-          <div className={`connection-indicator ${isAwsConnected ? "connected" : "demo"}`}><span />{isAwsConnected ? "Connected to AWS" : "Demo workspace"}</div>
+          <div className={`connection-indicator ${isAwsConnected ? "connected" : "demo"}`}><span />{isAwsConnected ? "AWS backend configured" : "Demo workspace"}</div>
           <div className="help-card"><div className="help-icon"><CircleHelp size={17} /></div><strong>Need a hand?</strong><span>Your seating plan is saved as you go.</span></div>
           <div className="profile-row"><div className="host-avatar"><Crown size={15} /></div><div><strong>Event host</strong><small>Wedding planner</small></div><ChevronDown size={15} /></div>
         </div>
@@ -415,7 +569,7 @@ function App() {
       <main className="workspace">
         <header className="topbar">
           <div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-slash">/</span><strong>{view === "overview" ? "Overview" : view === "guests" ? "Guest list" : "Seating plan"}</strong></div>
-          <div className="topbar-actions"><span className="saved-label"><span /> All changes saved</span><button className="outline-button" onClick={() => void copyRsvpLink()}><Link2 size={16} /> <span>{copied ? "Copied!" : "Share RSVP link"}</span><Copy className="copy-icon" size={14} /></button></div>
+          <div className="topbar-actions"><span className="saved-label"><span /> All changes saved</span><button className="outline-button" onClick={() => void copyHostLink()}><Link2 size={16} /> <span>{copied ? "Copied!" : "Private host link"}</span><Copy className="copy-icon" size={14} /></button></div>
         </header>
 
         <div className="content">
@@ -455,7 +609,7 @@ function App() {
             <>
               <section className="page-heading">
                 <div><div className="eyebrow"><span className="eyebrow-dot" /> THE PEOPLE WHO MAKE YOUR DAY</div><h1>Your guest list</h1><p className="subheading">Add guests, organize groups, and keep track of RSVPs.</p></div>
-                <button className="outline-button large" onClick={() => void copyRsvpLink()}><Link2 size={16} /> Share RSVP link <Copy size={14} /></button>
+                <button className="outline-button large" onClick={() => void copyHostLink()}><Link2 size={16} /> Copy private host link <Copy size={14} /></button>
               </section>
               <div className="guest-workspace">
                 <section className="panel add-guest-panel">
@@ -476,15 +630,15 @@ function App() {
                       {guests.map((guest) => (
                         <tr key={guest.id}>
                           <td><div className="guest-cell"><Avatar name={guest.name} /><strong>{guest.name}</strong></div></td>
-                          <td>{guest.groupName ? <span className="group-chip">{guest.groupName}</span> : <span className="muted-cell">No group</span>}</td>
-                          <td><select className={`status-select ${guest.rsvpStatus.toLowerCase()}`} value={guest.rsvpStatus} onChange={(input) => void updateGuest(guest.eventId, guest.id, { rsvpStatus: input.target.value as RsvpStatus }).then(refresh).catch((caught: Error) => setError(caught.message))}><option value="PENDING">Awaiting RSVP</option><option value="ATTENDING">Accepted</option><option value="DECLINED">Declined</option></select></td>
+                          <td><button className="group-edit-button" onClick={() => startEditingGuest(guest)} title={`Edit seating preferences for ${guest.name}`}>{guest.groupName ? <span className="group-chip">{guest.groupName}</span> : <span className="muted-cell">No group</span>}<Pencil size={12} /></button></td>
+                          <td><select className={`status-select ${guest.rsvpStatus.toLowerCase()}`} value={guest.rsvpStatus} onChange={(input) => { if (!hostToken) return; void updateGuest(guest.eventId, guest.id, hostToken, { rsvpStatus: input.target.value as RsvpStatus }).then(refresh).catch((caught: Error) => setError(caught.message)); }}><option value="PENDING">Awaiting RSVP</option><option value="ATTENDING">Accepted</option><option value="DECLINED">Declined</option></select></td>
                           <td>{tableAssignments.has(guest.id) ? <span className="seat-chip">Table {tableAssignments.get(guest.id)}</span> : <span className="muted-cell">—</span>}</td>
-                          <td><button className="delete-guest" title={`Remove ${guest.name}`} aria-label={`Remove ${guest.name}`} onClick={() => void handleDeleteGuest(guest)}><Trash2 size={15} /></button></td>
+                          <td className="guest-actions-cell"><button className="delete-guest" title={`Copy private RSVP link for ${guest.name}`} aria-label={`Copy private RSVP link for ${guest.name}`} onClick={() => void copyGuestInvite(guest)}><Link2 size={15} /></button><button className="delete-guest" title={`Remove ${guest.name}`} aria-label={`Remove ${guest.name}`} onClick={() => void handleDeleteGuest(guest)}><Trash2 size={15} /></button></td>
                         </tr>
                       ))}
                     </tbody></table></div>
                   )}
-                  {guests.length > 0 && <div className="guest-table-foot"><span>{guests.length} invited · {capacity} seats available</span><button className="text-button" onClick={() => void copyRsvpLink()}><Link2 size={14} /> Copy guest RSVP link</button></div>}
+                  {guests.length > 0 && <div className="guest-table-foot"><span>{guests.length} invited · {capacity} seats available</span><span>Copy the link icon beside a guest to invite them privately.</span></div>}
                 </section>
               </div>
             </>
@@ -502,7 +656,7 @@ function App() {
                 <>
                   <div className={`plan-status-banner ${plan.status === "PUBLISHED" ? "published" : "draft"}`}><div className="status-banner-icon">{plan.status === "PUBLISHED" ? <CheckCircle2 size={19} /> : <Sparkles size={18} />}</div><div><strong>{plan.status === "PUBLISHED" ? "Your plan is published" : "Your draft is ready to review"}</strong><span>{occupiedSeats} guests seated · {unseated.length} still need a seat</span></div>{plan.status !== "PUBLISHED" && <button className="publish-button" disabled={busy || unseated.length > 0} onClick={() => void handlePublish()}><Check size={16} /> Publish plan</button>}{plan.status === "PUBLISHED" && <span className="published-pill"><Check size={13} /> LIVE</span>}</div>
                   {unseated.length > 0 && <div className="warning-banner"><CircleHelp size={17} /><span><strong>{unseated.length} guest{unseated.length === 1 ? "" : "s"} need a seat.</strong> Add table capacity or adjust groups and try generating again.</span></div>}
-                  <div className="table-grid">{plan.tables.map((table) => <TableCard key={table.number} table={table} capacity={event.tableCapacity} />)}</div>
+                  <div className="table-grid">{plan.tables.map((table) => <TableCard key={table.number} table={table} capacity={event.tableCapacity} tableCount={event.tableCount} editable={plan.status === "DRAFT"} busy={busy} onMove={moveGuestToTable} />)}</div>
                   <section className="panel plan-legend"><div className="legend-item"><span className="legend-avatar sample-a">A</span><span>Guests in the same group stay together</span></div><div className="legend-item"><span className="legend-lock"><Check size={13} /></span><span>Keep-apart preferences are respected</span></div><div className="legend-item"><span className="legend-seats"><Utensils size={14} /></span><span>Table capacity: {event.tableCapacity}</span></div></section>
                 </>
               )}
@@ -511,6 +665,7 @@ function App() {
         </div>
         <footer className="app-footer"><span>Made for your big day <span className="footer-heart">♥</span></span><span>SeatSync <i>·</i> Make room for what matters.</span></footer>
       </main>
+      {editingGuest && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditingGuest(null); }}><section className="edit-modal" role="dialog" aria-modal="true" aria-labelledby="edit-guest-title"><div className="modal-heading"><div><span className="section-kicker">SEATING PREFERENCES</span><h2 id="edit-guest-title">{editingGuest.name}</h2></div><button className="icon-button" aria-label="Close dialog" onClick={() => setEditingGuest(null)}><X size={17} /></button></div><form onSubmit={(form) => void saveGuestPreferences(form)} className="edit-guest-form"><label>Seat with group<input maxLength={60} value={editGroupName} placeholder="Leave blank for no group" onChange={(input) => setEditGroupName(input.target.value)} /></label><label>Keep apart from<select multiple value={editAvoidGuestIds} onChange={(input) => setEditAvoidGuestIds(Array.from(input.target.selectedOptions, (option) => option.value))}>{guests.filter((guest) => guest.id !== editingGuest.id).map((guest) => <option key={guest.id} value={guest.id}>{guest.name}</option>)}</select><small className="field-hint">A guest's own group must not include someone they need to sit apart from.</small></label><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setEditingGuest(null)}>Cancel</button><button className="primary-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />} Save preferences</button></div></form></section></div>}
       <Toast error={error} notice={notice} onDismiss={() => { setError(""); setNotice(""); }} />
     </div>
   );
@@ -545,8 +700,15 @@ function MiniPlan({ plan, capacity }: { plan: SeatingPlan; capacity: number }) {
   return <div className="mini-plan"><div className="mini-plan-meta"><span className={`status-pill ${plan.status.toLowerCase()}`}>{plan.status === "PUBLISHED" ? "Published" : "Draft plan"}</span><span>{plan.tables.reduce((count, table) => count + table.guests.length, 0)} guests seated</span></div><div className="mini-table-list">{tables.map((table) => <div className="mini-table" key={table.number}><div className="table-number">{String(table.number).padStart(2, "0")}</div><div className="mini-table-info"><strong>Table {table.number}</strong><div className="mini-avatars">{table.guests.slice(0, 4).map((guest) => <Avatar key={guest.id} name={guest.name} />)}{table.guests.length > 4 && <span className="more-guests">+{table.guests.length - 4}</span>}</div></div><span className="table-capacity">{table.guests.length}/{capacity}</span></div>)}</div>{!tables.length && <span className="mini-empty">No guests are seated yet.</span>}</div>;
 }
 
-function TableCard({ table, capacity }: { table: SeatingPlan["tables"][number]; capacity: number }) {
-  return <article className="table-card"><header className="table-card-header"><div className="table-roundel"><Utensils size={16} /></div><div><span className="section-kicker">YOUR TABLE</span><h3>Table {String(table.number).padStart(2, "0")}</h3></div><span className="table-capacity">{table.guests.length} <i>/ {capacity}</i></span></header><div className="table-visual"><span className="table-center" /><span className="seat-dot seat-top-left" /><span className="seat-dot seat-top-right" /><span className="seat-dot seat-right" /><span className="seat-dot seat-bottom-right" /><span className="seat-dot seat-bottom-left" /><span className="seat-dot seat-left" /></div><div className="table-guest-list">{table.guests.length ? table.guests.map((guest) => <div className="table-guest" key={guest.id}><Avatar name={guest.name} /><span>{guest.name}</span>{guest.groupName && <small>{guest.groupName}</small>}</div>) : <div className="empty-table">This table is waiting for guests.</div>}</div><footer className="table-card-footer"><span><Users size={14} /> {table.guests.length} guest{table.guests.length === 1 ? "" : "s"}</span>{table.guests.length === capacity && <span className="table-full"><CheckCircle2 size={14} /> Full</span>}</footer></article>;
+function TableCard({ table, capacity, tableCount, editable, busy, onMove }: {
+  table: SeatingPlan["tables"][number];
+  capacity: number;
+  tableCount: number;
+  editable: boolean;
+  busy: boolean;
+  onMove: (guest: Guest, tableNumber: number) => void;
+}) {
+  return <article className="table-card"><header className="table-card-header"><div className="table-roundel"><Utensils size={16} /></div><div><span className="section-kicker">YOUR TABLE</span><h3>Table {String(table.number).padStart(2, "0")}</h3></div><span className="table-capacity">{table.guests.length} <i>/ {capacity}</i></span></header><div className="table-visual"><span className="table-center" /><span className="seat-dot seat-top-left" /><span className="seat-dot seat-top-right" /><span className="seat-dot seat-right" /><span className="seat-dot seat-bottom-right" /><span className="seat-dot seat-bottom-left" /><span className="seat-dot seat-left" /></div><div className="table-guest-list">{table.guests.length ? table.guests.map((guest) => <div className="table-guest" key={guest.id}><Avatar name={guest.name} /><span>{guest.name}</span>{editable && <label className="move-guest-control" aria-label={`Move ${guest.name}`}><select value={table.number} disabled={busy} onChange={(input) => void onMove(guest, Number(input.target.value))}><option value={table.number}>Move…</option>{Array.from({ length: tableCount }, (_, index) => index + 1).filter((number) => number !== table.number).map((number) => <option key={number} value={number}>Table {number}</option>)}</select></label>}{guest.groupName && <small>{guest.groupName}</small>}</div>) : <div className="empty-table">This table is waiting for guests.</div>}</div><footer className="table-card-footer"><span><Users size={14} /> {table.guests.length} guest{table.guests.length === 1 ? "" : "s"}</span>{table.guests.length === capacity && <span className="table-full"><CheckCircle2 size={14} /> Full</span>}</footer></article>;
 }
 
 function Toast({ error, notice, onDismiss }: { error: string; notice: string; onDismiss: () => void }) {

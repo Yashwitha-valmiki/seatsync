@@ -9,7 +9,7 @@ Thoughtful wedding seating, made simple. SeatSync helps a host manage a guest li
 - Share a link for guests to update their RSVP.
 - Generate a seating draft. Declined guests are excluded; pending guests are included so the host can plan ahead.
 - Publish a plan, review table assignments, and export the plan as CSV.
-- Local mode saves a demo event in browser storage. Configure AppSync to use the deployed AWS backend and live subscriptions.
+- Local mode saves a demo event in browser storage. Hosted mode uses AppSync, DynamoDB, Lambda, and Step Functions.
 
 The solver uses a bounded constraint search. It reports when seating rules cannot be satisfied instead of quietly creating an invalid arrangement.
 
@@ -17,7 +17,7 @@ The solver uses a bounded constraint search. It reports when seating rules canno
 
 - React + TypeScript + Vite
 - AWS Amplify Hosting for the web app
-- AWS AppSync GraphQL API and subscriptions
+- AWS AppSync GraphQL API
 - Amazon DynamoDB on-demand table with 90-day item expiry
 - AWS Lambda (Python 3.12) for API operations and seating generation
 - AWS Step Functions Express workflow to run the solver
@@ -31,7 +31,7 @@ npm ci
 npm run dev
 ```
 
-Without AWS environment variables the app runs in local demo mode and stores its data in this browser. Use **Explore with sample wedding data** to try guest management, preferences, seating, publishing, and CSV export.
+Without AWS environment variables the app runs in local demo mode and stores its data in this browser. Use **Explore with sample wedding data** to try guest management, private RSVP links, seating, publishing, and CSV export.
 
 Run the seating solver tests after installing the local test dependency:
 
@@ -56,7 +56,7 @@ On the first CDK deployment in an account/region, bootstrap CDK if prompted:
 npx cdk bootstrap aws://ACCOUNT_ID/REGION
 ```
 
-The deployment outputs `GraphqlUrl`, `GraphqlApiKey`, and `AwsRegion`. Keep the API key out of source control. It is intended for a public demo client and can be extracted from the deployed site; never treat it as user authentication or use this API for sensitive information.
+The deployment outputs `GraphqlUrl`, `GraphqlApiKey`, and `AwsRegion`. The AppSync API key is public in a browser app and is not the security boundary. Event operations require a separate random 256-bit host secret, stored only as a SHA-256 hash in DynamoDB. Each guest receives a separate random RSVP token; only its hash is stored, and it can access or update only that guest's response. Rotating an invite invalidates the old link.
 
 ## Deploy the web app
 
@@ -64,10 +64,12 @@ The deployment outputs `GraphqlUrl`, `GraphqlApiKey`, and `AwsRegion`. Keep the 
 2. Set these environment variables in the Amplify app's build settings, using the backend stack outputs:
    - `VITE_APPSYNC_URL` = `GraphqlUrl`
    - `VITE_APPSYNC_API_KEY` = `GraphqlApiKey`
-   - `VITE_AWS_REGION` = `AwsRegion`
+   - `VITE_APP_MODE` = `aws`
 3. Keep the default `amplify.yml` build settings and deploy. Amplify provides the HTTPS `amplifyapp.com` link for the hackathon submission.
 
-Build locally with the same backend config by setting those `VITE_...` variables before `npm run build`.
+The private host URL contains its access token in the URL fragment (after `#`, so it is not sent in HTTP requests). Save that private link securely; there is no account-based recovery if it is lost. Copy each guest's individual RSVP URL from the link icon beside their name. Only share the guest link with its intended recipient. A published plan reveals only the recipient's own table through their link.
+
+Host dashboards recheck data every 15 seconds while open. This avoids unauthenticated subscriptions that could expose guest-list changes to anyone who knows an event ID.
 
 ## Budget and cleanup
 
@@ -82,6 +84,16 @@ npm run destroy
 
 Delete or disconnect the Amplify hosting app separately in the Amplify console. The DynamoDB table is configured for stack removal; deleting the stack permanently deletes event data.
 
-## Privacy note
+## Access and privacy
 
-Use demo data or guest names only. Do not enter phone numbers, email addresses, addresses, accessibility or health information, or other sensitive details. The current hackathon MVP uses an AppSync API key in the browser and is not an authentication system; anyone who has the event link may be able to access and change event information. Share event links only with people you trust. DynamoDB item expiry is asynchronous, so it is not an exact deletion deadline.
+The host URL is a bearer secret: anyone who receives it has host control. Store it privately and use **Copy private host link** only for a trusted co-host. Guest RSVP links are individual bearer secrets and should be sent privately. If a link is forwarded, the host can rotate it. The API key alone does not grant event access.
+
+This is a hackathon app, not an audited event-management service. Do not store phone numbers, email addresses, home addresses, payment data, or sensitive accessibility/health details. Use a dedicated AWS account, enable billing alerts, review the deployed IAM permissions, and test with consenting participants before using real guest names. DynamoDB TTL expiry is asynchronous; use stack teardown to delete the demo data. The host token cannot currently be recovered if its private link is lost.
+
+## Automated checks
+
+```sh
+npm ci && npm run build
+cd infra && npm ci && npm run build && npx cdk synth --quiet
+cd .. && npm run test:solver
+```

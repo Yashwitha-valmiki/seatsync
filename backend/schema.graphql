@@ -14,6 +14,16 @@ type Guest {
   groupName: String!
   avoidGuestIds: [ID!]!
   rsvpStatus: String!
+  inviteToken: String
+}
+
+type GuestPortal {
+  eventName: String!
+  eventDate: String!
+  guestName: String!
+  rsvpStatus: String!
+  tableNumber: Int
+  seatingPublished: Boolean!
 }
 
 type SeatingTable {
@@ -53,29 +63,25 @@ input UpdateGuestInput {
 }
 
 type Query {
-  getEvent(id: ID!): Event
-  getGuests(eventId: ID!): [Guest!]!
-  getPlan(eventId: ID!): SeatingPlan
+  getEvent(id: ID!, hostToken: String!): Event
+  getGuests(eventId: ID!, hostToken: String!): [Guest!]!
+  getPlan(eventId: ID!, hostToken: String!): SeatingPlan
+  getGuestPortal(token: String!): GuestPortal!
 }
 
 type Mutation {
-  createEvent(input: CreateEventInput!): Event!
-  addGuest(input: GuestInput!): Guest!
-  updateGuest(input: UpdateGuestInput!): Guest!
-  removeGuest(eventId: ID!, id: ID!): Guest!
-  generatePlan(eventId: ID!): SeatingPlan!
-  publishPlan(eventId: ID!): SeatingPlan!
-}
-
-type Subscription {
-  onGuestChanged(eventId: ID!): Guest
-    @aws_subscribe(mutations: ["addGuest", "updateGuest", "removeGuest"])
-  onPlanChanged(eventId: ID!): SeatingPlan
-    @aws_subscribe(mutations: ["generatePlan", "publishPlan"])
+  createEvent(input: CreateEventInput!, hostToken: String!): Event!
+  addGuest(input: GuestInput!, hostToken: String!): Guest!
+  rotateGuestInvite(eventId: ID!, guestId: ID!, hostToken: String!): Guest!
+  updateGuest(input: UpdateGuestInput!, hostToken: String!): Guest!
+  removeGuest(eventId: ID!, id: ID!, hostToken: String!): Guest!
+  moveGuests(eventId: ID!, guestIds: [ID!]!, tableNumber: Int!, hostToken: String!): SeatingPlan!
+  generatePlan(eventId: ID!, hostToken: String!): SeatingPlan!
+  publishPlan(eventId: ID!, hostToken: String!): SeatingPlan!
+  submitGuestRsvp(token: String!, status: String!): GuestPortal!
 }
 
 schema {
   query: Query
   mutation: Mutation
-  subscription: Subscription
 }

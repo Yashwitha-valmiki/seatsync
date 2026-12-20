@@ -27,6 +27,12 @@ export class SeatSyncStack extends Stack {
       timeToLiveAttribute: "expiresAt",
       removalPolicy: RemovalPolicy.DESTROY,
     });
+    table.addGlobalSecondaryIndex({
+      indexName: "byInviteToken",
+      partitionKey: { name: "inviteTokenHash", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "eventId", type: dynamodb.AttributeType.STRING },
+      projectionType: dynamodb.ProjectionType.ALL,
+    });
 
     const backendPath = path.join(__dirname, "../../backend");
     const solver = new lambda.Function(this, "SeatingSolver", {
@@ -99,8 +105,18 @@ export class SeatSyncStack extends Stack {
     });
     const dataSource = api.addLambdaDataSource("SeatSyncResolverSource", resolver);
     for (const [typeName, fieldNames] of Object.entries({
-      Query: ["getEvent", "getGuests", "getPlan"],
-      Mutation: ["createEvent", "addGuest", "updateGuest", "removeGuest", "generatePlan", "publishPlan"],
+      Query: ["getEvent", "getGuests", "getPlan", "getGuestPortal"],
+      Mutation: [
+        "createEvent",
+        "addGuest",
+        "rotateGuestInvite",
+        "updateGuest",
+        "removeGuest",
+        "moveGuests",
+        "generatePlan",
+        "publishPlan",
+        "submitGuestRsvp",
+      ],
     })) {
       for (const fieldName of fieldNames) {
         dataSource.createResolver(`${fieldName}Resolver`, { typeName, fieldName });
