@@ -1,99 +1,138 @@
 # SeatSync
 
-Thoughtful wedding seating, made simple. SeatSync helps a host manage a guest list, collect RSVPs, honor group and keep-apart preferences, generate a capacity-aware table plan, and publish it for guests.
+**A seat for everyone.** SeatSync helps wedding hosts coordinate guest RSVPs and create seating plans that respect table capacity, social groups, and keep-apart preferences.
 
-## What works
+> Built for Winter Hacks in collaboration with AWS Builder Center.
 
-- Create an event with a date, number of tables, and seats per table.
-- Add and remove guests, organize people into groups that should sit together, and set guests who should sit at separate tables.
-- Share a link for guests to update their RSVP.
-- Generate a seating draft. Declined guests are excluded; pending guests are included so the host can plan ahead.
-- Publish a plan, review table assignments, and export the plan as CSV.
-- Local mode saves a demo event in browser storage. Hosted mode uses AppSync, DynamoDB, Lambda, and Step Functions.
+## Project submission
 
-The solver uses a bounded constraint search. It reports when seating rules cannot be satisfied instead of quietly creating an invalid arrangement.
+Wedding seating is difficult to coordinate when guest responses change, groups need to stay together, and some guests need separate tables. SeatSync brings those details into one workspace and checks the seating constraints before a plan can be published.
 
-## Stack
+- **Audience:** Wedding hosts and planners
+- **Source code:** [Yashwitha-valmiki/seatsync](https://github.com/Yashwitha-valmiki/seatsync)
+- **Live demo:** Pending AWS Amplify deployment
 
-- React + TypeScript + Vite
-- AWS Amplify Hosting for the web app
-- AWS AppSync GraphQL API
-- Amazon DynamoDB on-demand table with 730-day item expiry
-- AWS Lambda (Python 3.12) for API operations and seating generation
-- AWS Step Functions Express workflow to run the solver
+## What it does
+
+- Create an event with a date, table count, and seats per table.
+- Add and remove guests, track RSVPs, and share an individual private RSVP link with each guest.
+- Group guests who should sit together and mark guests who must sit at separate tables.
+- Generate a draft seating plan. Declined guests are excluded; pending guests are included so hosts can plan ahead.
+- Move guests between tables while preserving group and keep-apart constraints.
+- Validate the plan before publishing it. Guests see only their own table assignment, and only after publication.
+- Export table assignments as CSV.
+- Try the workflow with sample wedding data in the app.
+
+The seating solver uses a bounded constraint search. If it cannot find an arrangement that satisfies all constraints and capacity limits, it reports the problem instead of publishing an invalid plan.
+
+## AWS architecture
+
+```mermaid
+flowchart LR
+    Host[Host browser] --> Web[React app on AWS Amplify]
+    Guest[Guest RSVP link] --> Web
+    Web --> API[AWS AppSync GraphQL API]
+    API --> Resolver[Resolver AWS Lambda]
+    Resolver --> Data[(Amazon DynamoDB)]
+    Resolver --> Workflow[AWS Step Functions Express]
+    Workflow --> Solver[Seating solver AWS Lambda]
+    Solver --> Data
+```
+
+- **Frontend:** React, TypeScript, and Vite, hosted on AWS Amplify.
+- **API:** AWS AppSync GraphQL, backed by AWS Lambda resolvers.
+- **Persistence:** Amazon DynamoDB on-demand table with a guest-invite lookup index and 730-day item expiry.
+- **Seating generation:** AWS Step Functions Express invokes a Python 3.12 Lambda solver.
+- **Updates:** The host dashboard refreshes every 15 seconds; it does not use public guest-list subscriptions.
 
 ## Run locally
 
-Requirements: Node.js 20+ and npm.
+Requirements: Node.js 20 or later, npm, and Python 3.
 
 ```sh
+git clone https://github.com/Yashwitha-valmiki/seatsync.git
+cd seatsync
 npm ci
 npm run dev
 ```
 
-Without AWS environment variables the app runs in local demo mode and stores its data in this browser. Use **Explore with sample wedding data** to try guest management, private RSVP links, seating, publishing, and CSV export.
+Open the local URL printed by Vite. Without AWS environment variables, the app uses demo mode and stores data in the current browser's local storage. Select **Explore with sample wedding data** to try guest management, RSVPs, seating, publishing, and CSV export.
 
-Run the seating solver tests after installing the local test dependency:
+## Checks
+
+Build the frontend:
+
+```sh
+npm ci
+npm run build
+```
+
+Run the backend seating and access-control tests:
 
 ```sh
 python -m pip install -r backend/requirements-dev.txt
 npm run test:solver
 ```
 
-## Deploy the backend
-
-Requirements: AWS CLI credentials for the account, Node.js 20+, and an AWS region that supports AppSync and Step Functions Express.
+Build and synthesize the AWS infrastructure:
 
 ```sh
 cd infra
 npm ci
+npm run build
+npx cdk synth --quiet
+```
+
+## Deploy to AWS
+
+The deployment uses AWS CDK. Configure AWS credentials with permission to deploy the stack, choose a region that supports AppSync and Step Functions Express, and set that same region in the AWS CLI and CDK commands. Example below uses `ap-south-1` (Mumbai).
+
+### Backend
+
+From the repository root:
+
+```sh
+cd infra
+npm ci
+export AWS_DEFAULT_REGION=ap-south-1
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+npx cdk bootstrap "aws://${ACCOUNT_ID}/ap-south-1"
 npm run deploy
 ```
 
-On the first CDK deployment in an account/region, bootstrap CDK if prompted:
+Bootstrap is needed once for each AWS account and region. The deployment outputs `GraphqlUrl`, `GraphqlApiKey`, and `AwsRegion`.
 
-```sh
-npx cdk bootstrap aws://ACCOUNT_ID/REGION
-```
+### Frontend
 
-The deployment outputs `GraphqlUrl`, `GraphqlApiKey`, and `AwsRegion`. The AppSync API key is public in a browser app and is not the security boundary. Event operations require a separate random 256-bit host secret, stored only as a SHA-256 hash in DynamoDB. Each guest receives a separate random RSVP token; only its hash is stored, and it can access or update only that guest's response. Rotating an invite invalidates the old link.
+In AWS Amplify, create a hosting app connected to this repository's `main` branch. Keep the existing `amplify.yml` build settings and set these Amplify environment variables using the backend stack outputs:
 
-## Deploy the web app
+| Variable | Value |
+| --- | --- |
+| `VITE_APPSYNC_URL` | `GraphqlUrl` |
+| `VITE_APPSYNC_API_KEY` | `GraphqlApiKey` |
+| `VITE_APP_MODE` | `aws` |
 
-1. In AWS Amplify, create a **Basic** hosting app and connect this GitHub repository's `main` branch.
-2. Set these environment variables in the Amplify app's build settings, using the backend stack outputs:
-   - `VITE_APPSYNC_URL` = `GraphqlUrl`
-   - `VITE_APPSYNC_API_KEY` = `GraphqlApiKey`
-   - `VITE_APP_MODE` = `aws`
-3. Keep the default `amplify.yml` build settings and deploy. Amplify provides the HTTPS `amplifyapp.com` link for the hackathon submission.
+Deploy the branch and use the Amplify-provided HTTPS URL as the live demo link. Re-deploy after changing build environment variables.
 
-The private host URL contains its access token in the URL fragment (after `#`, so it is not sent in HTTP requests). Save that private link securely; there is no account-based recovery if it is lost. Copy each guest's individual RSVP URL from the link icon beside their name. Only share the guest link with its intended recipient. A published plan reveals only the recipient's own table through their link.
+## Security and privacy
 
-Host dashboards recheck data every 15 seconds while open. This avoids unauthenticated subscriptions that could expose guest-list changes to anyone who knows an event ID.
+- Host and guest links are bearer secrets. Anyone who receives a host link can control that event; guest links are limited to the intended guest's RSVP and personal table view.
+- Host and guest tokens are generated from cryptographically secure randomness. Only SHA-256 hashes are stored in DynamoDB; tokens are not stored there.
+- The AppSync API key is included in the browser app and is not the event-access security boundary.
+- Save the private host link securely. There is no account-based recovery if it is lost. Hosts can rotate a guest's invite to invalidate an old link.
+- Do not enter phone numbers, email addresses, home addresses, payment details, or sensitive health/accessibility information. Use consenting participants and non-sensitive demo data.
 
-## Budget and cleanup
+SeatSync is a hackathon project, not an audited event-management service. DynamoDB TTL deletion is asynchronous. Removing the CDK stack permanently deletes its table; delete or disconnect the Amplify app separately.
 
-The app avoids always-on compute and uses DynamoDB on-demand billing. AWS usage is not guaranteed to fit within any particular credit balance; check credit eligibility, expiration, and spend in AWS Billing. Configure a billing budget alert before deploying. Alerts notify you but do not stop resources.
+## Cost and cleanup
 
-When the demo is over, remove the backend stack:
+The stack uses on-demand DynamoDB and serverless services, but AWS charges depend on usage, region, account plan, and credit eligibility. Credits are not a spending cap. Review the AWS Billing console and configure budget alerts before deployment; alerts do not stop resources.
+
+To remove the backend stack:
 
 ```sh
 cd infra
 npm run destroy
 ```
 
-Delete or disconnect the Amplify hosting app separately in the Amplify console. The DynamoDB table is configured for stack removal; deleting the stack permanently deletes event data.
-
-## Access and privacy
-
-The host URL is a bearer secret: anyone who receives it has host control. Store it privately and use **Copy private host link** only for a trusted co-host. Guest RSVP links are individual bearer secrets and should be sent privately. If a link is forwarded, the host can rotate it. The API key alone does not grant event access.
-
-This is a hackathon app, not an audited event-management service. Do not store phone numbers, email addresses, home addresses, payment data, or sensitive accessibility/health details. Use a dedicated AWS account, enable billing alerts, review the deployed IAM permissions, and test with consenting participants before using real guest names. DynamoDB TTL expiry is asynchronous; use stack teardown to delete the demo data. The host token cannot currently be recovered if its private link is lost.
-
-## Automated checks
-
-```sh
-npm ci && npm run build
-cd infra && npm ci && npm run build && npx cdk synth --quiet
-cd .. && npm run test:solver
-```
+Delete the Amplify hosting app separately in the AWS console. Stack removal permanently deletes event data.
